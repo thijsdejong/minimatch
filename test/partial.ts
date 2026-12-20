@@ -26,4 +26,49 @@ test('partial matches', () => {
   assert.equal(mm('a/a', '*/**/?/**', { partial: true }), true)
   assert.equal(mm('a/a/.x', '*/**/?/**', { partial: true }), false)
   assert.equal(mm('.x/a', '*/**/?/**', { partial: true }), false)
+
+  // leading ** fast path with options, negation, dots, level 2, and Windows
+  assert.equal(mm('a/b/c', '**/x/y/z', { partial: true }), true)
+  assert.equal(mm('a/.b/c', '**/x/y/z', { partial: true }), false)
+  assert.equal(
+    mm('a/.b/c', '**/x/y/z', { partial: true, dot: true }),
+    true,
+  )
+  assert.equal(
+    mm('a/../c', '**/x/y/z', { partial: true, dot: true }),
+    false,
+  )
+  assert.equal(
+    mm('a/b/../c', '**/x/y/z', { partial: true, optimizationLevel: 2 }),
+    true,
+  )
+  assert.equal(mm('a/b', '!**/x', { partial: true }), false)
+  assert.equal(
+    mm('a/b', '!**/x', { partial: true, flipNegate: true }),
+    true,
+  )
+  assert.equal(mm('.x', '!**/x', { partial: true }), true)
+  assert.equal(mm('/', '!**/x', { partial: true }), true)
+  assert.equal(mm('', '**/x', { partial: true }), true)
+  assert.equal(
+    mm('a//b', '**/x', { partial: true, preserveMultipleSlashes: true }),
+    true,
+  )
+  assert.equal(
+    mm('a\\b\\c', '**/x', { partial: true, platform: 'win32' }),
+    true,
+  )
+  assert.equal(
+    mm('a\\.b\\c', '**/x', { partial: true, platform: 'win32' }),
+    false,
+  )
+  assert.equal(
+    mm('a\\.b\\c', '**/x', {
+      partial: true,
+      platform: 'win32',
+      dot: true,
+    }),
+    true,
+  )
+  assert.equal(mm('a/b', '{z,**/x}', { partial: true }), true)
 })

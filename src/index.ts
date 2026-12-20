@@ -824,6 +824,9 @@ const dotPortion = (
  */
 export type PathSeps = '/' | '\\' | 'both'
 
+const pathSep = (f: string, isWindows: boolean): PathSeps =>
+  !isWindows || !f.includes('\\') ? '/' : f.includes('/') ? 'both' : '\\'
+
 const isSep = (c: number, sep: PathSeps) =>
   sep === '/' ? c === 47 : sep === '\\' ? c === 92 : c === 47 || c === 92
 
@@ -884,6 +887,8 @@ export class Minimatch {
   // portions, of each row before it is split. See #canMatch.
   #endCheck: boolean
   #literalCheck: boolean
+  // true if any row starts with `**`, for partial matching before splitting
+  #startsGlobstar: boolean
   // level 2 resolves `.` and `..` portions in the path
   #level2: boolean
   // the unicode normalization form, if any
@@ -959,6 +964,7 @@ export class Minimatch {
       return [...new Set(lits)]
     })
     this.#literalCheck = this.#literals.some(l => l.length)
+    this.#startsGlobstar = this.set.some(row => row[0] === GLOBSTAR)
     this.#shapes = this.set.map((row, r) => {
       const [p0, p1, p2] = row
       if (this.#endRows[r] && row.length === 2) {
@@ -1346,12 +1352,7 @@ export class Minimatch {
   // level 2, this is only known if none of them are `.` or `..`, so
   // that the path does not change when it is resolved.
   #canMatch(f: string): 'no' | 'yes' | 'maybe' {
-    const sep: PathSeps =
-      !this.isWindows || !f.includes('\\')
-        ? '/'
-        : f.includes('/')
-          ? 'both'
-          : '\\'
+    const sep = pathSep(f, this.isWindows)
     // the portions that f.split(/\/+/) would end with, and where they
     // start in f, found when a row needs them. `ends` is 0 until they
     // are found, then 1, or -1 if they can not be used.
@@ -2330,6 +2331,23 @@ export class Minimatch {
     }
 
     const options = this.options
+
+    // In partial mode, a row starting with `**` matches any path whose
+    // portions can all be walked by `**`, without splitting the path.
+    if (
+      partial &&
+      this.#startsGlobstar &&
+      !this.#form &&
+      !dotPortion(
+        f,
+        0,
+        f.length,
+        !!options.dot,
+        pathSep(f, this.isWindows),
+      )
+    ) {
+      return options.flipNegate ? true : !this.negate
+    }
 
     // treat the test path as a set of pathparts. If it was not just
     // split or checked, check that it can match before splitting it.
