@@ -85,6 +85,12 @@ test('rows of different lengths are not merged', () => {
   assert.deepEqual(new Minimatch('x/{a,b}*/y/{c,d}*/z').globParts, [
     ['x', '@(a*|b*)', 'y', '@(c*|d*)', 'z'],
   ])
+  assert.deepEqual(new Minimatch('{a*/x*,b*/y*,c*}').globParts, [
+    ['a*', 'x*'],
+    ['b*', 'y*'],
+    ['c*'],
+  ])
+  assert.equal(new Minimatch('a\\x[y').match('ax[y'), true)
 })
 
 // GHSA-cf2h-pxjq-68xw: building a key by joining the whole row at

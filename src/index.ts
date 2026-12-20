@@ -507,7 +507,11 @@ export const braceExpand = (
 
   // Thanks to Yeting Li <https://github.com/yetingli> for
   // improving this regexp to avoid a ReDOS vulnerability.
-  if (options.nobrace || !/\{(?:(?!\{).)*\}/.test(pattern)) {
+  if (
+    options.nobrace ||
+    !pattern.includes('{') ||
+    !/\{(?:(?!\{).)*\}/.test(pattern)
+  ) {
     // shortcut. no need to expand.
     return [pattern]
   }
@@ -517,12 +521,17 @@ export const braceExpand = (
   // escaped magic character (for example '\\\*') into a live one.
   // Double every pair, so an escaped backslash comes back out still
   // escaped. The parity of each run of backslashes is unchanged.
-  let p = pattern.replace(/\\\\/g, '\\\\\\\\')
+  let p = pattern.includes('\\\\')
+    ? pattern.replace(/\\\\/g, '\\\\\\\\')
+    : pattern
   // brace-expansion does not know about [...] classes. In
   // windowsPathsNoEscape mode, escape() writes a literal brace as '[{]'
   // or '[}]'. Escape the brace for brace-expansion, which removes that
   // backslash again, leaving '[{]' or '[}]'.
-  if (options.windowsPathsNoEscape || options[AWE_KEY] === false) {
+  if (
+    (options.windowsPathsNoEscape || options[AWE_KEY] === false) &&
+    p.includes('[')
+  ) {
     p = p.replace(/\[([{}])\]/g, '[\\$1]')
   }
   return expand(p, { max: limit(options.braceExpandMax) })
@@ -599,21 +608,35 @@ const classEnd = (pattern: string, start: number) => {
 // a pattern that is in fact literal (eg, `[]`), but never the
 // reverse, so a string result is always safe to compare directly.
 const literal = (pattern: string, noext: boolean): string | undefined => {
+  const len = pattern.length
   // a pattern that is only an empty extglob, such as `?()`, is literal
-  if (!noext && /^[?*+@]\(\)$/.test(pattern)) return pattern
+  if (
+    !noext &&
+    len === 3 &&
+    pattern.charCodeAt(1) === 40 &&
+    pattern.charCodeAt(2) === 41 &&
+    '?*+@'.includes(pattern.charAt(0))
+  ) {
+    return pattern
+  }
   let lit = ''
-  for (let i = 0; i < pattern.length; i++) {
-    const c = pattern.charAt(i)
-    if (c === '\\') {
+  let plain = true
+  for (let i = 0; i < len; i++) {
+    const code = pattern.charCodeAt(i)
+    if (code === 92) {
+      if (plain) {
+        lit = pattern.slice(0, i)
+        plain = false
+      }
       // a trailing \ is a literal \
-      lit += pattern.charAt(++i) || c
-    } else if (c === '*' || c === '?') {
+      lit += pattern.charAt(++i) || '\\'
+    } else if (code === 42 || code === 63) {
       return undefined
-    } else if (c === '[') {
+    } else if (code === 91) {
       const close = classEnd(pattern, i)
       if (close === -1) {
         // not closed, so the [ is a literal
-        lit += c
+        if (!plain) lit += '['
         continue
       }
       // a class of one char, such as `[*]` or `[\b]`, is a literal
@@ -622,20 +645,24 @@ const literal = (pattern: string, noext: boolean): string | undefined => {
       if ([...body].length !== 1 || '!^'.includes(pattern.charAt(i + 1))) {
         return undefined
       }
+      if (plain) {
+        lit = pattern.slice(0, i)
+        plain = false
+      }
       lit += body
       i = close
     } else if (
       !noext &&
-      '+@!'.includes(c) &&
-      pattern.charAt(i + 1) === '(' &&
+      (code === 43 || code === 64 || code === 33) &&
+      pattern.charCodeAt(i + 1) === 40 &&
       pattern.includes(')', i + 2)
     ) {
       return undefined
-    } else {
-      lit += c
+    } else if (!plain) {
+      lit += pattern.charAt(i)
     }
   }
-  return lit
+  return plain ? pattern : lit
 }
 
 // The matching engine compiles and walks extglobs recursively, so a
@@ -896,13 +923,13 @@ export class Minimatch {
   #endRows: boolean[] = []
   // brace expansion can make the same portion in many rows, so they
   // share one Matcher, and the states that it caches
-  #matchers = new Map<string, Matcher>()
+  #matchers?: Map<string, Matcher>
   // parse() returns PENDING in place of a Matcher
   #pending = false
   // the char that marks numeric ranges in globSet, if any
   #rangeMark?: string
   // the GlobstarParts of each pattern row, by start index and partial
-  #globstarParts = new WeakMap<ParseReturn[], GlobstarParts[]>()
+  #globstarParts?: WeakMap<ParseReturn[], GlobstarParts[]>
 
   constructor(pattern: string, options: MinimatchOptions = {}) {
     assertValidPattern(pattern)
@@ -1051,7 +1078,8 @@ export class Minimatch {
     this.parseNegate()
 
     // step 2: expand braces
-    this.globSet = [...new Set(this.#expandBraces())]
+    const expanded = this.#expandBraces()
+    this.globSet = expanded.length <= 1 ? expanded : [...new Set(expanded)]
 
     // step 3: now we have a set, so turn each one into a series of
     // path-portion matching patterns.
@@ -1132,38 +1160,117 @@ export class Minimatch {
   // `@(a|b|...)`. Then a path is only walked once for all of them,
   // for example with `**/*.{js,ts}`.
   mergeRows() {
+    if (this.set.length < 2) return
+
+    let len = 0
+    for (const r of this.set) {
+      if (r.length > len) len = r.length
+    }
+    const matcherCols: number[] = []
+    for (let k = 0; k < len; k++) {
+      let count = 0
+      for (const r of this.set) {
+        const v = r[k]
+        if (v === PENDING || v instanceof Matcher) {
+          if (++count === 2) {
+            matcherCols.push(k)
+            break
+          }
+        }
+      }
+    }
+    if (!matcherCols.length) return
+
+    // Fast 1-pass merge when only one column has multiple Matchers.
+    if (matcherCols.length === 1) {
+      const k = matcherCols[0]!
+      const groups = new Map<string, number[]>()
+      const set = this.set
+      const gp = this.globParts
+      for (let i = 0; i < set.length; i++) {
+        const v = set[i]![k]
+        if (
+          !(v === PENDING || v instanceof Matcher) ||
+          !extSafe(gp[i]![k]!)
+        ) {
+          continue
+        }
+        const parts = gp[i]!
+        let key: string
+        if (parts.length === 2) {
+          key = '2:' + parts[1 - k]!
+        } else {
+          key = String(parts.length)
+          for (let j = 0; j < parts.length; j++) {
+            if (j !== k) {
+              const pj = parts[j]!
+              key += ':' + pj.length + ':' + pj
+            }
+          }
+        }
+        const g = groups.get(key)
+        if (g) g.push(i)
+        else groups.set(key, [i])
+      }
+      const drop = new Set<number>()
+      for (const g of groups.values()) {
+        if (g.length < 2) continue
+        const first = g[0]!
+        let glob = '@(' + gp[first]![k]!
+        for (let j = 1; j < g.length; j++) {
+          glob += '|' + gp[g[j]!]![k]!
+        }
+        glob += ')'
+        if (
+          glob.length > MAX_PATTERN_LENGTH ||
+          extglobCount(glob) > MAX_EXTGLOBS
+        ) {
+          continue
+        }
+        gp[first]![k] = glob
+        set[first]![k] = this.parse(glob) as Matcher
+        for (let j = 1; j < g.length; j++) drop.add(g[j]!)
+      }
+      if (drop.size) {
+        this.set = set.filter((_, i) => !drop.has(i))
+        this.globParts = gp.filter((_, i) => !drop.has(i))
+      }
+      return
+    }
+
+    let keys = this.#mergeKeys()
     let merged = true
     while (merged) {
       merged = false
-      // a single row cannot be merged with anything
-      if (this.set.length < 2) return
-      let keys = this.#mergeKeys()
-      const len = Math.max(0, ...this.set.map(r => r.length))
-      for (let k = 0; k < len; k++) {
+      const R = this.set.length + 1
+      for (const k of matcherCols) {
         // the rows that are the same other than at portion k, keyed
         // by the ids of the parts before k and the parts after k,
         // which are at most the number of rows
         const groups = new Map<number, number[]>()
-        const R = this.set.length + 1
-        this.set.forEach((row, i) => {
+        for (let i = 0; i < this.set.length; i++) {
+          const v = this.set[i]![k]
           if (
-            !(row[k] instanceof Matcher || row[k] === PENDING) ||
+            !(v === PENDING || v instanceof Matcher) ||
             !extSafe(this.globParts[i]![k]!)
           ) {
-            return
+            continue
           }
           const { pre, suf } = keys[i]!
           const key = pre[k]! * R + suf[k + 1]!
           const g = groups.get(key)
           if (g) g.push(i)
           else groups.set(key, [i])
-        })
+        }
         const drop = new Set<number>()
         for (const g of groups.values()) {
           if (g.length < 2) continue
-          const [first, ...rest] = g as [number, ...number[]]
-          const alts = g.map(i => this.globParts[i]![k]!)
-          const glob = `@(${alts.join('|')})`
+          const first = g[0]!
+          let glob = '@(' + this.globParts[first]![k]!
+          for (let j = 1; j < g.length; j++) {
+            glob += '|' + this.globParts[g[j]!]![k]!
+          }
+          glob += ')'
           // merging is only an optimization, so leave the rows as they
           // are if the merged portion would be too long or have too
           // many extglobs
@@ -1175,7 +1282,7 @@ export class Minimatch {
           }
           this.globParts[first]![k] = glob
           this.set[first]![k] = this.parse(glob) as Matcher
-          for (const i of rest) drop.add(i)
+          for (let j = 1; j < g.length; j++) drop.add(g[j]!)
         }
         if (drop.size) {
           merged = true
@@ -1292,29 +1399,39 @@ export class Minimatch {
   // get rid of adjascent ** and resolve .. portions
   levelOneOptimize(globParts: string[][]) {
     return globParts.map(parts => {
-      // .. can not remove the root of a Windows path
-      const root = this.#rootIndex(parts) + 1
-      parts = parts.reduce((set: string[], part) => {
-        const prev = set[set.length - 1]
-        if (part === '**' && prev === '**') {
-          return set
-        }
-        if (part === '..') {
-          if (
-            set.length > root &&
-            prev &&
-            prev !== '..' &&
-            prev !== '.' &&
-            prev !== '**'
-          ) {
-            set.pop()
-            return set
+      let needsOpt = parts.length === 0
+      if (!needsOpt) {
+        for (let i = 0; i < parts.length; i++) {
+          const p = parts[i]
+          if (p === '..' || (p === '**' && parts[i - 1] === '**')) {
+            needsOpt = true
+            break
           }
         }
+      }
+      if (!needsOpt) return parts
+      // .. can not remove the root of a Windows path
+      const root = this.#rootIndex(parts) + 1
+      const set: string[] = []
+      for (const part of parts) {
+        const prev = set[set.length - 1]
+        if (part === '**' && prev === '**') {
+          continue
+        }
+        if (
+          part === '..' &&
+          set.length > root &&
+          prev &&
+          prev !== '..' &&
+          prev !== '.' &&
+          prev !== '**'
+        ) {
+          set.pop()
+          continue
+        }
         set.push(part)
-        return set
-      }, [])
-      return parts.length === 0 ? [''] : parts
+      }
+      return set.length === 0 ? [''] : set
     })
   }
 
@@ -1511,7 +1628,9 @@ export class Minimatch {
   #split(f: string) {
     const { isWindows, preserveMultipleSlashes } = this
     // windows: need to use /, not \
-    let parts = this.#slashSplit(isWindows ? f.split('\\').join('/') : f)
+    let parts = this.#slashSplit(
+      isWindows && f.includes('\\') ? f.replaceAll('\\', '/') : f,
+    )
     // normalize each portion, so that a char that normalizes to `/`
     // does not make a new portion
     const normalize = this.#form
@@ -1982,10 +2101,11 @@ export class Minimatch {
     partial: boolean,
     patternIndex: number,
   ): GlobstarParts {
-    let byStart = this.#globstarParts.get(pattern)
+    const gsCache = (this.#globstarParts ??= new WeakMap())
+    let byStart = gsCache.get(pattern)
     if (!byStart) {
       byStart = []
-      this.#globstarParts.set(pattern, byStart)
+      gsCache.set(pattern, byStart)
     }
     const key = patternIndex * 2 + (partial ? 1 : 0)
     const found = byStart[key]
@@ -2210,7 +2330,8 @@ export class Minimatch {
   // be inside a [...] class, expand all of them instead.
   #expandBraces(): string[] {
     const { pattern } = this
-    if (this.options.nobrace) return this.braceExpand()
+    if (this.options.nobrace || !pattern.includes('{')) return [pattern]
+    if (!pattern.includes('..')) return this.braceExpand()
     let code = 0xe000
     while (pattern.includes(String.fromCharCode(code))) {
       if (++code > 0xf8ff) return this.braceExpand()
@@ -2285,7 +2406,18 @@ export class Minimatch {
     }
 
     if (this.#pending) return PENDING
-    let m = this.#matchers.get(pattern)
+    if (this.globParts.length <= 1) {
+      if (!noext) assertValidExtglobs(pattern)
+      return new Matcher(pattern, {
+        nocase,
+        noext,
+        dot,
+        normalize,
+        ...(rangeMark && { rangeMark }),
+      })
+    }
+    const matchers = (this.#matchers ??= new Map())
+    let m = matchers.get(pattern)
     if (!m) {
       if (!noext) assertValidExtglobs(pattern)
       m = new Matcher(pattern, {
@@ -2295,7 +2427,7 @@ export class Minimatch {
         normalize,
         ...(rangeMark && { rangeMark }),
       })
-      this.#matchers.set(pattern, m)
+      matchers.set(pattern, m)
     }
     return m
   }
