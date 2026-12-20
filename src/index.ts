@@ -792,6 +792,17 @@ const uncHost = (p: ParseReturn[]) => {
 const walkable = (p: string, dot: boolean) =>
   !isDots(p) && (dot || !p.startsWith('.'))
 
+// True if a portion starting at `k` (where f[k] === '.') is `.` or `..`.
+const isDotPortionAt = (
+  f: string,
+  k: number,
+  end: number,
+  sep: PathSeps,
+) => {
+  const n = f.charCodeAt(k + 1) === 46 ? k + 2 : k + 1
+  return n >= end || isSep(f.charCodeAt(n), sep)
+}
+
 // True if a portion of the path from `start` to `end` can not be
 // walked by **: one that starts with `.`, or with `dot`, one that is
 // `.` or `..`. `start` is the start of a portion, and `end` is the end
@@ -803,11 +814,24 @@ const dotPortion = (
   dot: boolean,
   sep: PathSeps,
 ) => {
+  if (start >= end) return false
+  if (sep !== 'both') {
+    if (f.charCodeAt(start) === 46) {
+      if (!dot || isDotPortionAt(f, start, end, sep)) return true
+    }
+    const needle = sep === '/' ? '/.' : '\\.'
+    for (
+      let d = f.indexOf(needle, start);
+      d !== -1 && d + 1 < end;
+      d = f.indexOf(needle, d + 2)
+    ) {
+      if (!dot || isDotPortionAt(f, d + 1, end, sep)) return true
+    }
+    return false
+  }
   for (let k = start; k < end;) {
     if (f.charCodeAt(k) === 46) {
-      if (!dot) return true
-      const n = f.charCodeAt(k + 1) === 46 ? k + 2 : k + 1
-      if (n >= end || isSep(f.charCodeAt(n), sep)) return true
+      if (!dot || isDotPortionAt(f, k, end, sep)) return true
     }
     // the start of the next portion, after any run of separators
     const s = nextSep(f, k, sep)
@@ -1489,7 +1513,12 @@ export class Minimatch {
           ? e - s === x.length && f.startsWith(x, s)
           : e > s && x.testUnchecked(f.slice(s, e))
       if (hit && !dotPortion(f, next, f.length, dot, sep)) return 'yes'
-      if (head || dotPortion(f, s, next, dot, sep)) return 'no'
+      if (
+        head ||
+        (f.charCodeAt(s) === 46 && (!dot || isDotPortionAt(f, s, e, sep)))
+      ) {
+        return 'no'
+      }
       s = next
     }
     return 'no'
