@@ -141,10 +141,25 @@ export const minimatch = (
   pattern: string,
   options?: MinimatchOptions,
 ) => {
+  if (
+    !options &&
+    lastCacheMM &&
+    lastCacheKey === 0 &&
+    pattern === lastCachePattern
+  ) {
+    let clean = true
+    // oxlint-disable-next-line guard-for-in
+    for (const _ in noOptions) {
+      clean = false
+      break
+    }
+    if (clean) return lastCacheMM.match(p)
+  }
+
   assertValidPattern(pattern)
 
   // shortcut: comments match nothing.
-  if (!options?.nocomment && pattern.charAt(0) === '#') {
+  if (!options?.nocomment && pattern.charCodeAt(0) === 35) {
     return false
   }
 
@@ -161,6 +176,11 @@ export const minimatch = (
 // with large brace expansions would fill the heap.
 let cache = new Map<number | string, Map<string, Minimatch>>()
 let oldCache = new Map<number | string, Map<string, Minimatch>>()
+let defaultCache = new Map<string, Minimatch>()
+let oldDefaultCache = new Map<string, Minimatch>()
+let lastCacheKey: number | string = 0
+let lastCachePattern = ''
+let lastCacheMM: Minimatch | undefined
 let cacheSize = 0
 let cacheTotalWeight = 0
 const cacheMax = 256
@@ -220,33 +240,6 @@ void allOptionsKeyed
 
 // 0, 1 or 2 for undefined, falsy or truthy.
 const tri = (v: unknown) => (v === undefined ? 0 : v ? 2 : 1)
-
-// The weight of each boolean option's base-3 digit in the key. The
-// weights below 24 are for optimizationLevel (1), platform (3) and
-// windowsPathsNoEscape (12). tsc fails here if a boolean option is
-// not in the list.
-const booleanWeights = new Map<string, number>(
-  Object.keys({
-    nobrace: 0,
-    nocomment: 0,
-    nonegate: 0,
-    noglobstar: 0,
-    noext: 0,
-    nonull: 0,
-    partial: 0,
-    dot: 0,
-    nocase: 0,
-    nocaseMagicOnly: 0,
-    magicalBraces: 0,
-    matchBase: 0,
-    flipNegate: 0,
-    preserveMultipleSlashes: 0,
-    windowsNoMagicRoot: 0,
-  } satisfies Record<
-    Exclude<BooleanOption, 'windowsPathsNoEscape' | 'allowWindowsEscape'>,
-    0
-  >).map((k, i) => [k, 24 * 3 ** i]),
-)
 
 // JSON.stringify() only reads own keys, so the key is made from the
 // copy that Minimatch gets, which has the inherited keys as its own.
@@ -323,9 +316,52 @@ const optionsKey = (o: MinimatchOptions): number | string => {
         if (v !== undefined) return jsonKey(o)
         break
 
-      default:
-        // unknown keys have no weight
-        n += (booleanWeights.get(k) ?? 0) * tri(v)
+      // Base-3 digits (weights 24 * 3^i) for each boolean option
+      case 'nobrace':
+        n += 24 * tri(v)
+        break
+      case 'nocomment':
+        n += 72 * tri(v)
+        break
+      case 'nonegate':
+        n += 216 * tri(v)
+        break
+      case 'noglobstar':
+        n += 648 * tri(v)
+        break
+      case 'noext':
+        n += 1944 * tri(v)
+        break
+      case 'nonull':
+        n += 5832 * tri(v)
+        break
+      case 'partial':
+        n += 17496 * tri(v)
+        break
+      case 'dot':
+        n += 52488 * tri(v)
+        break
+      case 'nocase':
+        n += 157464 * tri(v)
+        break
+      case 'nocaseMagicOnly':
+        n += 472392 * tri(v)
+        break
+      case 'magicalBraces':
+        n += 1417176 * tri(v)
+        break
+      case 'matchBase':
+        n += 4251528 * tri(v)
+        break
+      case 'flipNegate':
+        n += 12754584 * tri(v)
+        break
+      case 'preserveMultipleSlashes':
+        n += 38263752 * tri(v)
+        break
+      case 'windowsNoMagicRoot':
+        n += 114791256 * tri(v)
+        break
     }
   }
   return wpe ? n + 12 : n
@@ -347,13 +383,36 @@ const copyOptions = (o: MinimatchOptions) => {
 const noOptions: MinimatchOptions = {}
 
 const cachedMinimatch = (pattern: string, options?: MinimatchOptions) => {
-  options ||= noOptions
-  const key = optionsKey(options)
-  let mm = cache.get(key)?.get(pattern)
-  if (mm) return mm
+  let key: number | string = 0
+  if (options) {
+    key = optionsKey(options)
+  } else {
+    // oxlint-disable-next-line guard-for-in
+    for (const _ in noOptions) {
+      key = optionsKey(noOptions)
+      break
+    }
+  }
+  if (
+    lastCacheMM &&
+    key === lastCacheKey &&
+    pattern === lastCachePattern
+  ) {
+    return lastCacheMM
+  }
+  let mm =
+    key === 0 ? defaultCache.get(pattern) : cache.get(key)?.get(pattern)
+  if (mm) {
+    lastCacheKey = key
+    lastCachePattern = pattern
+    lastCacheMM = mm
+    return mm
+  }
   mm =
-    oldCache.get(key)?.get(pattern) ??
-    new Minimatch(pattern, copyOptions(options))
+    (key === 0
+      ? oldDefaultCache.get(pattern)
+      : oldCache.get(key)?.get(pattern)) ??
+    new Minimatch(pattern, copyOptions(options || noOptions))
   const weight = cacheWeight(mm)
   // too big to keep, so it is compiled again each time
   if (weight > cacheMaxEntryWeight) return mm
@@ -362,15 +421,25 @@ const cachedMinimatch = (pattern: string, options?: MinimatchOptions) => {
     cacheTotalWeight + weight > cacheMaxWeight
   ) {
     oldCache = cache
+    oldDefaultCache = defaultCache
     cache = new Map()
+    defaultCache = new Map()
+    lastCacheMM = undefined
     cacheSize = 0
     cacheTotalWeight = 0
   }
-  let byPattern = cache.get(key)
-  if (!byPattern) cache.set(key, (byPattern = new Map()))
-  byPattern.set(pattern, mm)
+  if (key === 0) {
+    defaultCache.set(pattern, mm)
+  } else {
+    let byPattern = cache.get(key)
+    if (!byPattern) cache.set(key, (byPattern = new Map()))
+    byPattern.set(pattern, mm)
+  }
   cacheSize++
   cacheTotalWeight += weight
+  lastCacheKey = key
+  lastCachePattern = pattern
+  lastCacheMM = mm
   return mm
 }
 
